@@ -520,9 +520,9 @@ class MainWindow(QMainWindow):
         self.vod_count_label = QLabel("0개")
         self.vod_count_label.setObjectName("muted")
         self.filter_combo = QComboBox()
+        self.filter_combo.addItem("전체", "all")
         self.filter_combo.addItem("작업 대상", "work")
         self.filter_combo.addItem("신규만", "new")
-        self.filter_combo.addItem("전체", "all")
         self.filter_combo.addItem("숨긴 영상", "hidden")
         self.filter_combo.currentIndexChanged.connect(self.load_vods)
         self.sort_combo = QComboBox()
@@ -679,7 +679,7 @@ class MainWindow(QMainWindow):
 
     def load_vods(self) -> None:
         checked_vod_ids = set(self.selected_vod_ids())
-        mode = self.filter_combo.currentData() if hasattr(self, "filter_combo") else "work"
+        mode = self.filter_combo.currentData() if hasattr(self, "filter_combo") else "all"
         hidden = mode == "hidden"
         if mode == "new":
             states = [VodState.NEW.value]

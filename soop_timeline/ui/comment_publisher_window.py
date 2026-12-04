@@ -35,6 +35,7 @@ from ..services.comment_publisher import (
     build_mute_media_script,
     build_post_reply_script,
     build_post_root_script,
+    build_verify_reply_script,
     build_verify_root_script,
     root_needle,
     vod_page_url,
@@ -49,7 +50,7 @@ _SOOP_HOME = "https://www.sooplive.com/"
 # comment over XHR and re-renders, so give it time before verifying/replying.
 _SETTLE_MS = 1800
 _VERIFY_RETRY_MS = 1500
-_MAX_VERIFY_ATTEMPTS = 3
+_MAX_VERIFY_ATTEMPTS = 20  # Allow about 30 seconds for SOOP's asynchronous render.
 _COMMENT_CLICK_RECHECK_MS = 700
 _MAX_COMMENT_OPEN_ATTEMPTS = 4
 _BACKGROUND_WINDOW_POSITION = -10_000
@@ -84,6 +85,8 @@ class SoopCommentPublisher(QFrame):
         self._needle = ""
         self._posted_count = 0
         self._verify_attempts = 0
+        self._reply_prepare_attempts = 0
+        self._reply_previous_matches = 0
         # Auto-drive: log in if needed, then post after a single confirm.
         self._auto_posted = False
         # Background mode: the caller already confirmed, so skip the in-window
@@ -494,6 +497,8 @@ class SoopCommentPublisher(QFrame):
         self._needle = root_needle(plan.root_comment)
         self._posted_count = 0
         self._verify_attempts = 0
+        self._reply_prepare_attempts = 0
+        self._reply_previous_matches = 0
         self.publish_button.setEnabled(False)
         self.dump_button.setEnabled(False)
         self._set_status("댓글(1/1)을 등록하는 중…")
@@ -538,22 +543,11 @@ class SoopCommentPublisher(QFrame):
         if self._verify_attempts < _MAX_VERIFY_ATTEMPTS:
             self._schedule_publish(_VERIFY_RETRY_MS, self._verify_root, generation)
             return
-        # Verification is best-effort. The needle is the whole root comment, and
-        # the page routinely reformats long text (collapsing, escaping), so a
-        # miss here does not mean the post failed - in practice it posts fine.
-        # Carry on silently rather than blocking on a modal: this window runs
-        # off screen, so nobody can see what the dialog is asking about. A root
-        # that genuinely is missing still stops at the reply step's "find-parent".
-        logger.info(
-            "Root comment posted but not verified after %d attempts; continuing",
+        logger.warning(
+            "Root comment not verified after %d attempts; stopping publication",
             self._verify_attempts,
         )
-        self._posted_count = 1
-        if self._replies:
-            self._set_status("댓글 등록 확인은 건너뛰고 대댓글을 이어서 등록합니다…")
-            self._schedule_publish(0, self._post_next_reply, generation)
-            return
-        self._publish_done(generation)
+        self._publish_failed("댓글 등록 확인", {"stage": "verify-root"})
 
     def _post_next_reply(self, generation: int) -> None:
         if not self._publish_is_current(generation):
@@ -562,7 +556,8 @@ class SoopCommentPublisher(QFrame):
             self._publish_done(generation)
             return
         index = self._posted_count  # 1-based reply order equals current posted count
-        text = self._replies.pop(0)
+        # Keep the block queued until it is visible in the posted reply list.
+        text = self._replies[0]
         self._set_status(f"대댓글 {index}/{len(self._blocks) - 1}을 등록하는 중…")
         self.web_view.evaluate_js(
             build_post_reply_script(text, self._needle, self._publication_id),
@@ -573,10 +568,49 @@ class SoopCommentPublisher(QFrame):
         if not self._publish_is_current(generation):
             return
         payload = self._payload(result)
+        if payload and payload.get("pending"):
+            self._reply_prepare_attempts += 1
+            if self._reply_prepare_attempts < _MAX_VERIFY_ATTEMPTS:
+                self._set_status("댓글의 대댓글 입력창과 등록 버튼을 기다리는 중…")
+                self._schedule_publish(_VERIFY_RETRY_MS, self._post_next_reply, generation)
+                return
         if payload is None or not payload.get("ok"):
             self._publish_failed(f"대댓글 {self._posted_count}", payload)
             return
+        self._reply_previous_matches = int(payload.get("previousMatches", 0))
+        self._verify_attempts = 0
+        self._set_status(f"대댓글 {self._posted_count} 등록 요청 완료. 반영을 확인하는 중…")
+        self._schedule_publish(_SETTLE_MS, self._verify_reply, generation)
+
+    def _verify_reply(self, generation: int) -> None:
+        if not self._publish_is_current(generation):
+            return
+        self.web_view.evaluate_js(
+            build_verify_reply_script(
+                self._replies[0],
+                self._needle,
+                self._publication_id,
+                self._reply_previous_matches,
+            ),
+            lambda result, current=generation: self._on_verify_reply_result(result, current),
+        )
+
+    def _on_verify_reply_result(self, result: dict, generation: int) -> None:
+        if not self._publish_is_current(generation):
+            return
+        payload = self._payload(result)
+        if not (payload and payload.get("found")):
+            self._verify_attempts += 1
+            if self._verify_attempts < _MAX_VERIFY_ATTEMPTS:
+                self._schedule_publish(_VERIFY_RETRY_MS, self._verify_reply, generation)
+                return
+            self._publish_failed(
+                f"대댓글 {self._posted_count} 등록 확인", {"stage": "verify-reply"}
+            )
+            return
+        self._replies.pop(0)
         self._posted_count += 1
+        self._reply_prepare_attempts = 0
         if self._replies:
             self._schedule_publish(_SETTLE_MS, self._post_next_reply, generation)
         else:
@@ -608,14 +642,17 @@ class SoopCommentPublisher(QFrame):
             "find-parent": "방금 올린 댓글을 찾지 못했습니다.",
             "find-reply-input": "대댓글 입력창을 찾지 못했습니다.",
             "find-reply-submit": "대댓글 등록 버튼을 찾지 못했습니다(내용은 입력됨).",
+            "verify-root": "댓글이 목록에 반영된 것을 확인하지 못해 대댓글 등록을 중단했습니다.",
+            "verify-reply": "대댓글이 목록에 반영된 것을 확인하지 못해 다음 등록을 중단했습니다.",
         }.get(stage or "", "자동 등록에 필요한 요소를 찾지 못했습니다.")
         posted = ""
         if self._posted_count:
-            posted = f"\n\n여기까지 {self._posted_count}개 항목은 등록 시도되었습니다."
+            posted = f"\n\n여기까지 {self._posted_count}개 항목은 등록을 확인했습니다."
         QMessageBox.warning(
             self,
             "자동 등록 중단",
             f"{label} 단계에서 멈췄습니다: {stage_hint}{posted}\n\n"
+            "이미 전송한 항목은 나중에 반영될 수 있으니 다시 등록하기 전에 SOOP 댓글 목록을 확인하세요.\n\n"
             "'댓글 영역 구조 저장(진단)'으로 구조를 저장해 공유해 주시면 "
             "셀렉터를 맞춰 드립니다. 그 전에는 편집 탭의 '이 블록 복사'로 직접 등록하세요.",
         )

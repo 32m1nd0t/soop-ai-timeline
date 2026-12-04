@@ -9,11 +9,15 @@ from soop_timeline.services.comment_publisher import (
     build_login_probe_script,
     build_post_reply_script,
     build_post_root_script,
+    build_verify_reply_script,
     build_verify_root_script,
     root_needle,
     vod_page_url,
 )
-from soop_timeline.ui.comment_publisher_window import SoopCommentPublisher
+from soop_timeline.ui.comment_publisher_window import (
+    SoopCommentPublisher,
+    _MAX_VERIFY_ATTEMPTS,
+)
 
 
 class VodPageUrlTests(unittest.TestCase):
@@ -119,8 +123,142 @@ class ScriptBuilderTests(unittest.TestCase):
         self.assertIn(json.dumps("찾을 댓글", ensure_ascii=False), script)
         self.assertIn(json.dumps("run-reply", ensure_ascii=False), script)
 
+    def test_reply_verification_embeds_text_safely(self):
+        script = build_verify_reply_script(self.HOSTILE, "원댓글", "run-reply", 2)
+        self._assert_body_shape(script)
+        self.assertIn(json.dumps(self.HOSTILE, ensure_ascii=False), script)
+
 
 class PublisherWindowLogicTests(unittest.TestCase):
+    def _publisher(self, replies=("대댓글 1", "대댓글 2")):
+        publisher = SimpleNamespace(
+            _busy=True,
+            _closed=False,
+            _publish_cancelled=False,
+            _publish_generation=1,
+            _publication_id="run-1",
+            _blocks=["원댓글", *replies],
+            _needle="원댓글",
+            _replies=list(replies),
+            _posted_count=0,
+            _verify_attempts=0,
+            _reply_prepare_attempts=0,
+            _reply_previous_matches=0,
+            scheduled=[],
+            scripts=[],
+            failures=[],
+            completions=[],
+            statuses=[],
+            _payload=SoopCommentPublisher._payload,
+            _finish_busy=lambda: None,
+        )
+        publisher.web_view = SimpleNamespace(
+            evaluate_js=lambda script, callback: publisher.scripts.append((script, callback))
+        )
+        publisher._schedule_publish = lambda delay, callback, generation: (
+            publisher.scheduled.append((callback.__name__, generation))
+        )
+        publisher._set_status = publisher.statuses.append
+        publisher._publish_failed = lambda *args: publisher.failures.append(args)
+        publisher._publish_done = publisher.completions.append
+        for name in (
+            "_publish_is_current", "_on_root_result", "_verify_root", "_on_verify_result",
+            "_post_next_reply", "_on_reply_result", "_verify_reply", "_on_verify_reply_result",
+        ):
+            setattr(publisher, name, getattr(SoopCommentPublisher, name).__get__(publisher))
+        return publisher
+
+    @staticmethod
+    def _result(**payload):
+        return {"success": True, "result": payload}
+
+    def test_slow_root_is_polled_until_confirmed_before_any_reply(self):
+        publisher = self._publisher()
+        publisher._on_root_result(self._result(ok=True), 1)
+        for _ in range(5):  # Longer than the previous three-attempt cutoff.
+            publisher._on_verify_result(self._result(found=False), 1)
+        self.assertTrue(all(name == "_verify_root" for name, _ in publisher.scheduled))
+        self.assertEqual(publisher._posted_count, 0)
+        self.assertFalse(publisher.failures)
+        self.assertFalse(publisher.completions)
+
+        publisher._on_verify_result(self._result(found=True), 1)
+        self.assertEqual(publisher._posted_count, 1)
+        self.assertEqual(publisher.scheduled[-1], ("_post_next_reply", 1))
+
+    def test_unconfirmed_root_never_continues_or_reports_success(self):
+        for replies in ((), ("대댓글",)):
+            with self.subTest(replies=replies):
+                publisher = self._publisher(replies)
+                for _ in range(_MAX_VERIFY_ATTEMPTS):
+                    publisher._on_verify_result(self._result(found=False), 1)
+                self.assertEqual(publisher._posted_count, 0)
+                self.assertFalse(publisher.completions)
+                self.assertFalse(publisher.scripts)
+                self.assertTrue(all(name == "_verify_root" for name, _ in publisher.scheduled))
+                self.assertEqual(publisher.failures[-1][1]["stage"], "verify-root")
+
+    def test_delayed_reply_editor_keeps_the_same_block_queued(self):
+        publisher = self._publisher()
+        publisher._posted_count = 1
+        publisher._post_next_reply(1)
+        callback = publisher.scripts[-1][1]
+        callback(self._result(ok=False, pending=True, stage="find-reply-input"))
+        self.assertEqual(publisher.scheduled[-1], ("_post_next_reply", 1))
+        self.assertEqual(publisher._replies, ["대댓글 1", "대댓글 2"])
+        self.assertEqual(publisher._posted_count, 1)
+        self.assertFalse(publisher.failures)
+
+    def test_reply_editor_timeout_stops_without_consuming_block(self):
+        publisher = self._publisher()
+        publisher._posted_count = 1
+        for _ in range(_MAX_VERIFY_ATTEMPTS):
+            publisher._on_reply_result(
+                self._result(ok=False, pending=True, stage="find-reply-input"), 1
+            )
+        self.assertEqual(publisher._replies, ["대댓글 1", "대댓글 2"])
+        self.assertEqual(publisher.failures[-1][1]["stage"], "find-reply-input")
+        self.assertFalse(publisher.completions)
+
+    def test_each_reply_waits_for_confirmation_including_the_last(self):
+        publisher = self._publisher()
+        publisher._posted_count = 1
+        for index in (1, 2):
+            publisher._post_next_reply(1)
+            publisher.scripts[-1][1](self._result(ok=True, previousMatches=1))
+            self.assertEqual(publisher._posted_count, index)
+            self.assertEqual(publisher._reply_previous_matches, 1)
+            self.assertEqual(publisher.scheduled[-1], ("_verify_reply", 1))
+            self.assertFalse(publisher.completions)
+            publisher._on_verify_reply_result(self._result(found=False), 1)
+            self.assertEqual(publisher.scheduled[-1], ("_verify_reply", 1))
+            publisher._verify_reply(1)
+            publisher.scripts[-1][1](self._result(found=True))
+            self.assertEqual(publisher._posted_count, index + 1)
+        self.assertEqual(publisher._replies, [])
+        self.assertEqual(publisher.completions, [1])
+
+    def test_unconfirmed_reply_is_not_resubmitted_or_counted(self):
+        publisher = self._publisher()
+        publisher._posted_count = 1
+        publisher._on_reply_result(self._result(ok=True), 1)
+        for _ in range(_MAX_VERIFY_ATTEMPTS):
+            publisher._on_verify_reply_result(self._result(found=False), 1)
+        self.assertEqual(publisher._posted_count, 1)
+        self.assertEqual(publisher._replies, ["대댓글 1", "대댓글 2"])
+        self.assertTrue(all(name == "_verify_reply" for name, _ in publisher.scheduled))
+        self.assertEqual(publisher.failures[-1][1]["stage"], "verify-reply")
+        self.assertFalse(publisher.completions)
+
+    def test_cancel_during_reply_verification_ignores_late_success(self):
+        publisher = self._publisher()
+        publisher._posted_count = 1
+        SoopCommentPublisher.cancel_publish(publisher)
+        publisher._on_verify_reply_result(self._result(found=True), 1)
+        self.assertEqual(publisher._posted_count, 1)
+        self.assertFalse(publisher.scheduled)
+        self.assertFalse(publisher.completions)
+
     def test_background_mode_keeps_webview_normally_rendered_offscreen(self):
         calls: list[object] = []
         publisher = SimpleNamespace(

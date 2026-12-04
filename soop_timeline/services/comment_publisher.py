@@ -35,6 +35,7 @@ __all__ = [
     "build_comment_dump_script",
     "build_post_root_script",
     "build_verify_root_script",
+    "build_verify_reply_script",
     "build_post_reply_script",
     "build_mute_media_script",
     "COMMENT_INPUT_SELECTORS",
@@ -251,7 +252,7 @@ function __findSubmit(input, hints, scopeRoot) {
         const text = __controlText(el);
         return hints.some((hint) => text.includes(hint));
     };
-    let scope = scopeRoot || input;
+    let scope = input;
     for (let depth = 0; depth < 8 && scope; depth += 1) {
         let nodes = [];
         try {
@@ -261,6 +262,7 @@ function __findSubmit(input, hints, scopeRoot) {
         } catch (_) { nodes = []; }
         const hit = nodes.find(wanted);
         if (hit) { return { el: hit, disabled: !!hit.disabled, text: __controlText(hit) }; }
+        if (scope === scopeRoot) { break; }
         scope = scope.parentElement;
     }
     return { el: null, disabled: false, text: '' };
@@ -276,16 +278,34 @@ function __clickSubmit(info) {
     info.el.click();
     return true;
 }
+function __normalizeCommentText(text) {
+    // Timestamp links and line breaks can introduce/remove whitespace on render.
+    return (text || '').replace(/[\\s\\u200b-\\u200d\\ufeff]+/g, '');
+}
+function __postedText(el, rootOnly) {
+    const copy = el.cloneNode(true);
+    // Draft text must never count as proof of a successful submit. textContent
+    // also includes the full text when SOOP visually collapses long comments.
+    for (const draft of copy.querySelectorAll(
+        '[contenteditable], textarea, input, .cmmt_inp_wrap, .write_wrap, script, style'
+    )) { draft.remove(); }
+    if (rootOnly) {
+        for (const replies of copy.querySelectorAll('ul, ol')) { replies.remove(); }
+    }
+    return __normalizeCommentText(copy.textContent);
+}
+function __postedOccurrences(parent, text) {
+    const wanted = __normalizeCommentText(text);
+    return wanted ? __postedText(parent, false).split(wanted).length - 1 : 0;
+}
 function __commentNodesByText(needle) {
     if (!needle) { return []; }
-    const wanted = needle.replace(/\\s+/g, ' ').trim();
+    const wanted = __normalizeCommentText(needle);
+    // Search actual posted items, never the composer or the comment panel.
     const nodes = Array.from(document.querySelectorAll(
-        'ul.cmmt-list > li, li, article, div[class*="comment"], div[class*="cmt"]'
+        'ul.cmmt-list > li'
     ));
-    return nodes.filter((el) => {
-        const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-        return text.includes(wanted);
-    });
+    return nodes.filter((el) => __postedText(el, true).includes(wanted));
 }
 function __markExistingComments(needle, publicationId) {
     if (!publicationId) { return; }
@@ -295,29 +315,23 @@ function __markExistingComments(needle, publicationId) {
 }
 function __findCommentByText(needle, publicationId) {
     if (!needle) { return null; }
+    let nodes = __commentNodesByText(needle);
     if (publicationId) {
-        const tagged = Array.from(document.querySelectorAll(
-            '[data-soop-timeline-publish-id]'
-        )).find((el) => el.getAttribute('data-soop-timeline-publish-id') === publicationId);
+        const tagged = nodes.find(
+            (el) => el.getAttribute('data-soop-timeline-publish-id') === publicationId
+        );
         if (tagged) { return tagged; }
     }
-    let nodes = __commentNodesByText(needle);
     if (publicationId) {
         const fresh = nodes.filter(
             (el) => el.getAttribute('data-soop-timeline-before-id') !== publicationId
         );
         nodes = fresh;
     }
-    // Prefer the top-level comment item so reply controls remain inside the
-    // returned element. Fall back to the smallest matching generic container.
-    const topLevel = nodes.filter((el) => {
-        try { return el.matches('ul.cmmt-list > li'); } catch (_) { return false; }
-    });
-    const candidates = topLevel.length ? topLevel : nodes;
     let best = null;
     let bestLen = Infinity;
-    for (const el of candidates) {
-        const text = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+    for (const el of nodes) {
+        const text = __postedText(el, true);
         if (text.length < bestLen) { best = el; bestLen = text.length; }
     }
     if (best && publicationId) {
@@ -456,7 +470,7 @@ def build_post_reply_script(
     needle: str,
     publication_id: str = "",
 ) -> str:
-    """Open the reply box under the comment matching ``needle`` and submit ``text``."""
+    """Prepare/submit one reply; pending results are safe to poll before clicking."""
     wanted = _js(needle)
     run_id = _js(publication_id)
     reply_selectors = _js(list(REPLY_INPUT_SELECTORS))
@@ -468,23 +482,49 @@ def build_post_reply_script(
         + f"""
 if (!__loggedIn()) {{ return {{ ok: false, stage: 'not-logged-in' }}; }}
 const parent = __findCommentByText({wanted}, {run_id});
-if (!parent) {{ return {{ ok: false, stage: 'find-parent' }}; }}
+if (!parent) {{ return {{ ok: false, pending: true, stage: 'find-parent' }}; }}
 parent.scrollIntoView({{ block: 'center' }});
-// Open the reply editor if it is behind a toggle.
-let replyInput = __findInput({reply_selectors}, parent);
+// Open once, then let the window poll until the asynchronous editor is ready.
+const replyInput = __findInput({reply_selectors}, parent);
 if (!replyInput) {{
-    const toggle = __findSubmit(parent, {reply_hints}, parent);
-    if (toggle.el) {{ toggle.el.click(); }}
-    await __sleep(350);
-    replyInput = __findInput({reply_selectors}, parent) || __findInput({reply_selectors}, document);
+    if (!parent.hasAttribute('data-soop-timeline-reply-opening')) {{
+        const toggle = __findSubmit(parent, {reply_hints}, parent);
+        if (toggle.el && !toggle.disabled) {{
+            parent.setAttribute('data-soop-timeline-reply-opening', 'true');
+            toggle.el.click();
+        }}
+    }}
+    return {{ ok: false, pending: true, stage: 'find-reply-input' }};
 }}
-if (!replyInput) {{ return {{ ok: false, stage: 'find-reply-input' }}; }}
 __setValue(replyInput, {value});
 await __sleep(200);
-const scope = parent.contains(replyInput) ? parent : replyInput;
-const submit = __findSubmit(replyInput, {submit_hints}, scope);
-if (!submit.el) {{ return {{ ok: false, stage: 'find-reply-submit', filled: true }}; }}
+if (!parent.isConnected || !replyInput.isConnected) {{
+    return {{ ok: false, pending: true, stage: 'find-reply-input' }};
+}}
+const submit = __findSubmit(replyInput, {submit_hints}, parent);
+if (!submit.el || submit.disabled) {{
+    return {{ ok: false, pending: true, stage: 'find-reply-submit', filled: true }};
+}}
+const previousMatches = __postedOccurrences(parent, {value});
+parent.removeAttribute('data-soop-timeline-reply-opening');
 __clickSubmit(submit);
-return {{ ok: true, stage: 'submitted', filled: true, wasDisabled: submit.disabled, submitText: submit.text }};
+return {{ ok: true, stage: 'submitted', filled: true, previousMatches: previousMatches }};
+"""
+    ).strip()
+
+
+def build_verify_reply_script(
+    text: str,
+    needle: str,
+    publication_id: str = "",
+    previous_matches: int = 0,
+) -> str:
+    """Confirm that a new occurrence of the reply appeared under this parent."""
+    return (
+        _HELPERS
+        + f"""
+const parent = __findCommentByText({_js(needle)}, {_js(publication_id)});
+const found = !!parent && __postedOccurrences(parent, {_js(text)}) > {int(previous_matches)};
+return {{ ok: found, found: found }};
 """
     ).strip()
