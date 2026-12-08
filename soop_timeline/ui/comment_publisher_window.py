@@ -2,8 +2,9 @@
 
 The window reuses the same persistent ``webview2`` profile as the review player,
 so a sign-in done here (or there) is shared. SOOP's own login page handles the
-password; this app never reads or stores it. Posting drives the same comment box
-a signed-in user would use, one block at a time, only after an explicit confirm.
+password; this app never reads or stores it. Posting uses SOOP's authenticated
+web requests, one block at a time, only after an explicit confirm. Replies
+address the server's parent comment number.
 """
 
 from __future__ import annotations
@@ -35,9 +36,8 @@ from ..services.comment_publisher import (
     build_mute_media_script,
     build_post_reply_script,
     build_post_root_script,
-    build_verify_reply_script,
     build_verify_root_script,
-    root_needle,
+    build_cancel_publish_script,
     vod_page_url,
 )
 from .review_player import ResilientQtWebView2Widget, build_close_script
@@ -46,13 +46,11 @@ from .review_player import ResilientQtWebView2Widget, build_close_script
 logger = logging.getLogger(__name__)
 
 _SOOP_HOME = "https://www.sooplive.com/"
-# Delay after a submit click before we look for the result. SOOP posts the
-# comment over XHR and re-renders, so give it time before verifying/replying.
+# Poll the server list after its successful write response; replies are gated
+# by the parent ID and by each preceding write response.
 _SETTLE_MS = 1800
 _VERIFY_RETRY_MS = 1500
-_MAX_VERIFY_ATTEMPTS = 20  # Allow about 30 seconds for SOOP's asynchronous render.
-_COMMENT_CLICK_RECHECK_MS = 700
-_MAX_COMMENT_OPEN_ATTEMPTS = 4
+_MAX_VERIFY_ATTEMPTS = 20  # Allow the server list to reflect the accepted root.
 _BACKGROUND_WINDOW_POSITION = -10_000
 
 
@@ -82,11 +80,9 @@ class SoopCommentPublisher(QFrame):
         self._closed = False
         self._publication_id = ""
         self._replies: list[str] = []
-        self._needle = ""
+        self._parent_id = ""
         self._posted_count = 0
         self._verify_attempts = 0
-        self._reply_prepare_attempts = 0
-        self._reply_previous_matches = 0
         # Auto-drive: log in if needed, then post after a single confirm.
         self._auto_posted = False
         # Background mode: the caller already confirmed, so skip the in-window
@@ -94,12 +90,10 @@ class SoopCommentPublisher(QFrame):
         self._auto_confirmed = False
         self._login_redirect_done = False
         self._background_rendering = False
-        self._comment_click_in_flight = False
-        self._comment_open_attempts = 0
         self._login_poll_timer = QTimer(self)
         self._login_poll_timer.setInterval(2500)
         self._login_poll_timer.timeout.connect(self._poll_login)
-        # Keep the VOD audio/video muted while we drive the comment DOM.
+        # Keep the VOD muted while its session sends the comment requests.
         self._mute_timer = QTimer(self)
         self._mute_timer.setInterval(1000)
         self._mute_timer.timeout.connect(self._mute_media)
@@ -147,7 +141,7 @@ class SoopCommentPublisher(QFrame):
         self.dump_button = QPushButton("댓글 영역 구조 저장(진단)")
         self.dump_button.setToolTip(
             "로그인된 댓글창의 HTML 구조를 로그 폴더에 저장합니다. "
-            "자동 등록이 셀렉터를 못 찾을 때 이 파일로 정확한 위치를 맞춥니다."
+            "댓글 페이지 상태를 진단할 때 사용합니다."
         )
         self.dump_button.clicked.connect(self.dump_comment_dom)
         self.publish_button = QPushButton("댓글·대댓글 등록")
@@ -207,9 +201,8 @@ class SoopCommentPublisher(QFrame):
     def open_in_background(self) -> None:
         """Run auto-post in a normally rendered, off-screen WebView2 window.
 
-        A minimized WebView2 gives SOOP's responsive comment controls zero-sized
-        rectangles. Keep the page rendered off screen so the trusted comment-tab
-        click can be dispatched without stealing focus from the user.
+        Keep the browser active so its session requests and callbacks continue
+        without stealing focus from the user.
         """
         self._reopen_lifecycle()
         self._auto_confirmed = True
@@ -244,8 +237,6 @@ class SoopCommentPublisher(QFrame):
             pass
 
     def reload_vod_page(self) -> None:
-        self._comment_click_in_flight = False
-        self._comment_open_attempts = 0
         self._set_status("VOD 페이지를 다시 불러옵니다…")
         self.web_view.load_url(vod_page_url(self.vod.vod_id))
 
@@ -274,31 +265,22 @@ class SoopCommentPublisher(QFrame):
             return
         url = str(payload.get("url", ""))
         on_vod_page = "/player/" in url
-        has_input = bool(payload.get("hasCommentInput"))
         logged_in = bool(payload.get("loggedIn"))
         login_id = str(payload.get("loginId", ""))
         self._logged_in = logged_in
         # SOOP's VOD page is a SPA: DOMContentLoaded fires before its scripts
         # define isLogin() or render the comment area, so the first probes see an
         # empty page. Only trust a logged-out reading once the page has hydrated.
-        debug = payload.get("debug") or {}
-        page_ready = (
-            debug.get("isLoginFn") not in (None, "no-fn")
-            or bool(debug.get("hasWriteInput"))
-            or bool(debug.get("hasTabComment"))
-            or bool(debug.get("hasSelectTab"))
-        )
-        ready = logged_in and on_vod_page and has_input
+        page_ready = bool(payload.get("pageReady"))
+        ready = logged_in and on_vod_page and page_ready
         self.publish_button.setEnabled(ready and bool(self._blocks) and not self._busy)
 
         if self._busy:
             return
 
         if ready:
-            # Logged in and the box is present: stop waiting and drive posting.
+            # The authenticated page is ready; no comment tab is needed.
             self._stop_login_poll()
-            self._comment_click_in_flight = False
-            self._comment_open_attempts = 0
             who = f" · 아이디 {login_id}" if login_id else ""
             if self._auto_posted:
                 self._set_status(f"로그인 확인됨{who}.")
@@ -320,25 +302,6 @@ class SoopCommentPublisher(QFrame):
         if on_vod_page and not page_ready:
             # Still loading: keep polling instead of trusting the empty page.
             self._set_status("VOD 페이지를 불러오는 중… 로그인 상태를 확인합니다…")
-            self._start_login_poll()
-            return
-
-        if on_vod_page and logged_in and not has_input:
-            # SOOP ignores HTMLElement.click() for this responsive tab in
-            # WebView2. Dispatch a browser-level mouse click at the visible
-            # target reported by the probe, then check the input again quickly.
-            if self._try_open_comment_tab(debug):
-                self._set_status("로그인 확인됨. 댓글 탭을 자동으로 여는 중…")
-                self._start_login_poll()
-                return
-            if self._comment_open_attempts >= _MAX_COMMENT_OPEN_ATTEMPTS:
-                self._reveal()
-                self._set_status(
-                    "댓글 탭을 자동으로 열지 못했습니다. "
-                    "화면의 댓글 탭을 한 번 눌러 주세요."
-                )
-            else:
-                self._set_status("로그인 확인됨. 댓글 영역을 불러오는 중…")
             self._start_login_poll()
             return
 
@@ -370,43 +333,6 @@ class SoopCommentPublisher(QFrame):
             return
         self.web_view.evaluate_js(build_login_probe_script(), self._on_login_probe)
 
-    def _try_open_comment_tab(self, debug: object) -> bool:
-        if (
-            self._comment_click_in_flight
-            or self._comment_open_attempts >= _MAX_COMMENT_OPEN_ATTEMPTS
-            or not isinstance(debug, dict)
-        ):
-            return False
-        target = debug.get("commentClickTarget")
-        if not isinstance(target, dict):
-            return False
-        try:
-            x = float(target["x"])
-            y = float(target["y"])
-        except (KeyError, TypeError, ValueError):
-            return False
-        self._comment_open_attempts += 1
-        if not self.web_view.dispatch_page_click(x, y):
-            logger.warning(
-                "SOOP comment tab trusted click failed at %.1f, %.1f",
-                x,
-                y,
-            )
-            return False
-        self._comment_click_in_flight = True
-        self._schedule_lifecycle(
-            _COMMENT_CLICK_RECHECK_MS,
-            self._after_comment_tab_click,
-        )
-        return True
-
-    def _after_comment_tab_click(self) -> None:
-        if self._closed:
-            return
-        self._comment_click_in_flight = False
-        if not self._busy:
-            self._poll_login()
-
     # -- Diagnostics ---------------------------------------------------------
     def dump_comment_dom(self) -> None:
         self.web_view.evaluate_js(build_comment_dump_script(), self._on_dump_ready)
@@ -432,7 +358,7 @@ class SoopCommentPublisher(QFrame):
             "댓글 영역 구조 저장",
             f"현재 댓글 {comment_count}개가 보입니다.{truncated}\n\n"
             f"저장 위치:\n{target}\n\n"
-            "이 파일을 공유해 주시면 자동 등록 셀렉터를 정확히 맞출 수 있습니다.",
+            "댓글 페이지 상태를 확인할 때 사용하는 진단 자료입니다.",
         )
 
     # -- Publishing ----------------------------------------------------------
@@ -452,6 +378,11 @@ class SoopCommentPublisher(QFrame):
             return False
         self._publish_generation += 1
         self._publish_cancelled = True
+        # Also stop a request still doing its read-only preflight in JavaScript.
+        try:
+            self.web_view.evaluate_js(build_cancel_publish_script(self._publication_id))
+        except Exception:
+            logger.debug("Could not signal cancellation to the closing WebView2")
         self._replies.clear()
         self._finish_busy()
         if update_status:
@@ -494,16 +425,14 @@ class SoopCommentPublisher(QFrame):
         self._busy = True
         self._stop_login_poll()
         self._replies = list(plan.replies)
-        self._needle = root_needle(plan.root_comment)
+        self._parent_id = ""
         self._posted_count = 0
         self._verify_attempts = 0
-        self._reply_prepare_attempts = 0
-        self._reply_previous_matches = 0
         self.publish_button.setEnabled(False)
         self.dump_button.setEnabled(False)
         self._set_status("댓글(1/1)을 등록하는 중…")
         self.web_view.evaluate_js(
-            build_post_root_script(plan.root_comment, self._publication_id),
+            build_post_root_script(plan.root_comment, self._publication_id, self.vod.vod_id),
             lambda result, current=generation: self._on_root_result(result, current),
         )
         return True
@@ -515,14 +444,18 @@ class SoopCommentPublisher(QFrame):
         if payload is None or not payload.get("ok"):
             self._publish_failed("댓글", payload)
             return
-        self._set_status("댓글 등록 요청 완료. 반영을 확인하는 중…")
+        self._posted_count = 1
+        if not self._replies:
+            self._publish_done(generation)
+            return
+        self._set_status("서버에서 댓글 등록을 확인했습니다. 댓글 번호를 조회하는 중…")
         self._schedule_publish(_SETTLE_MS, self._verify_root, generation)
 
     def _verify_root(self, generation: int) -> None:
         if not self._publish_is_current(generation):
             return
         self.web_view.evaluate_js(
-            build_verify_root_script(self._needle, self._publication_id),
+            build_verify_root_script(self._publication_id),
             lambda result, current=generation: self._on_verify_result(result, current),
         )
 
@@ -531,8 +464,9 @@ class SoopCommentPublisher(QFrame):
             return
         payload = self._payload(result)
         found = bool(payload and payload.get("found"))
-        if found:
-            self._posted_count = 1
+        parent_id = str(payload.get("parentId", "")) if payload else ""
+        if found and parent_id.isascii() and parent_id.isdigit() and int(parent_id) > 0:
+            self._parent_id = parent_id
             if self._replies:
                 self._set_status("댓글 등록 확인. 대댓글을 이어서 등록합니다…")
                 self._schedule_publish(_SETTLE_MS, self._post_next_reply, generation)
@@ -556,11 +490,11 @@ class SoopCommentPublisher(QFrame):
             self._publish_done(generation)
             return
         index = self._posted_count  # 1-based reply order equals current posted count
-        # Keep the block queued until it is visible in the posted reply list.
+        # Keep the block queued until the server acknowledges this write.
         text = self._replies[0]
         self._set_status(f"대댓글 {index}/{len(self._blocks) - 1}을 등록하는 중…")
         self.web_view.evaluate_js(
-            build_post_reply_script(text, self._needle, self._publication_id),
+            build_post_reply_script(text, self._parent_id, self._publication_id, index),
             lambda result, current=generation: self._on_reply_result(result, current),
         )
 
@@ -568,49 +502,11 @@ class SoopCommentPublisher(QFrame):
         if not self._publish_is_current(generation):
             return
         payload = self._payload(result)
-        if payload and payload.get("pending"):
-            self._reply_prepare_attempts += 1
-            if self._reply_prepare_attempts < _MAX_VERIFY_ATTEMPTS:
-                self._set_status("댓글의 대댓글 입력창과 등록 버튼을 기다리는 중…")
-                self._schedule_publish(_VERIFY_RETRY_MS, self._post_next_reply, generation)
-                return
         if payload is None or not payload.get("ok"):
             self._publish_failed(f"대댓글 {self._posted_count}", payload)
             return
-        self._reply_previous_matches = int(payload.get("previousMatches", 0))
-        self._verify_attempts = 0
-        self._set_status(f"대댓글 {self._posted_count} 등록 요청 완료. 반영을 확인하는 중…")
-        self._schedule_publish(_SETTLE_MS, self._verify_reply, generation)
-
-    def _verify_reply(self, generation: int) -> None:
-        if not self._publish_is_current(generation):
-            return
-        self.web_view.evaluate_js(
-            build_verify_reply_script(
-                self._replies[0],
-                self._needle,
-                self._publication_id,
-                self._reply_previous_matches,
-            ),
-            lambda result, current=generation: self._on_verify_reply_result(result, current),
-        )
-
-    def _on_verify_reply_result(self, result: dict, generation: int) -> None:
-        if not self._publish_is_current(generation):
-            return
-        payload = self._payload(result)
-        if not (payload and payload.get("found")):
-            self._verify_attempts += 1
-            if self._verify_attempts < _MAX_VERIFY_ATTEMPTS:
-                self._schedule_publish(_VERIFY_RETRY_MS, self._verify_reply, generation)
-                return
-            self._publish_failed(
-                f"대댓글 {self._posted_count} 등록 확인", {"stage": "verify-reply"}
-            )
-            return
         self._replies.pop(0)
         self._posted_count += 1
-        self._reply_prepare_attempts = 0
         if self._replies:
             self._schedule_publish(_SETTLE_MS, self._post_next_reply, generation)
         else:
@@ -636,15 +532,22 @@ class SoopCommentPublisher(QFrame):
         self._reveal()
         stage = payload.get("stage") if isinstance(payload, dict) else None
         stage_hint = {
-            "not-logged-in": "로그인이 풀렸습니다. 다시 로그인한 뒤 시도하세요.",
-            "find-input": "댓글 입력창을 찾지 못했습니다.",
-            "find-submit": "등록 버튼을 찾지 못했습니다(내용은 입력됨).",
-            "find-parent": "방금 올린 댓글을 찾지 못했습니다.",
-            "find-reply-input": "대댓글 입력창을 찾지 못했습니다.",
-            "find-reply-submit": "대댓글 등록 버튼을 찾지 못했습니다(내용은 입력됨).",
-            "verify-root": "댓글이 목록에 반영된 것을 확인하지 못해 대댓글 등록을 중단했습니다.",
-            "verify-reply": "대댓글이 목록에 반영된 것을 확인하지 못해 다음 등록을 중단했습니다.",
-        }.get(stage or "", "자동 등록에 필요한 요소를 찾지 못했습니다.")
+            "wrong-page": "대상 VOD 페이지가 바뀌어 등록을 중단했습니다.",
+            "vod-info": "대상 영상 정보를 확인하지 못했습니다.",
+            "prepare-request": "등록 전 서버 조회에 실패했습니다. 아직 댓글을 전송하지 않았습니다.",
+            "server-rejected": "SOOP 서버가 등록을 거절했습니다.",
+            "write-uncertain": "등록 요청의 응답이 끊겼습니다. 중복 방지를 위해 재전송하지 않습니다.",
+            "missing-parent": "서버에서 확인한 원댓글 번호가 없어 대댓글을 중단했습니다.",
+            "missing-publication": "등록 세션을 확인하지 못했습니다.",
+            "invalid-content": "내용이 비어 있거나 5,000자 제한을 초과했습니다.",
+            "reply-order": "앞 대댓글의 등록이 확인되지 않아 중단했습니다.",
+            "cancelled": "등록이 취소되었습니다.",
+            "verify-root": "원댓글은 등록됐지만 서버 목록에서 댓글 번호를 확인하지 못해 대댓글을 중단했습니다.",
+        }.get(stage or "", "서버의 등록 결과를 확인하지 못했습니다.")
+        message = str(payload.get("message", ""))[:500] if payload else ""
+        if message:
+            stage_hint += f"\nSOOP 응답: {message}"
+        logger.warning("SOOP publication stopped: stage=%s confirmed=%d", stage, self._posted_count)
         posted = ""
         if self._posted_count:
             posted = f"\n\n여기까지 {self._posted_count}개 항목은 등록을 확인했습니다."
@@ -653,8 +556,7 @@ class SoopCommentPublisher(QFrame):
             "자동 등록 중단",
             f"{label} 단계에서 멈췄습니다: {stage_hint}{posted}\n\n"
             "이미 전송한 항목은 나중에 반영될 수 있으니 다시 등록하기 전에 SOOP 댓글 목록을 확인하세요.\n\n"
-            "'댓글 영역 구조 저장(진단)'으로 구조를 저장해 공유해 주시면 "
-            "셀렉터를 맞춰 드립니다. 그 전에는 편집 탭의 '이 블록 복사'로 직접 등록하세요.",
+            "편집 탭의 '이 블록 복사'로 아직 등록되지 않은 대댓글을 직접 등록할 수 있습니다.",
         )
         self._set_status(f"{label} 단계에서 중단됨: {stage_hint}")
 
